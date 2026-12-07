@@ -52,10 +52,36 @@ async function loadApp() {
   return mod.default
 }
 
-// Generate a fresh ephemeral keypair (the agent's durable signing key).
-// httpsig 2.0 requires the signing JWK to carry a fully-specified alg
-// (RFC 9864); WebCrypto's exportKey does not set one.
-async function makeEphemeralKeyPair(): Promise<{ publicJwk: JsonWebKey; privateJwk: JsonWebKey }> {
+// WebCrypto import parameters for the agent key algorithms under test.
+const AGENT_KEY_IMPORT: Record<string, RsaHashedImportParams | Algorithm> = {
+  RS256: { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+  Ed25519: { name: 'Ed25519' },
+}
+
+// Generate a fresh agent keypair (the agent's durable signing key). Mirrors
+// public/app.js: RS256, RSASSA-PKCS1-v1_5 with SHA-256, 2048-bit modulus,
+// exponent 65537, public JWK reduced to kty, n, e and alg.
+async function makeEphemeralKeyPair(
+  modulusLength = 2048,
+): Promise<{ publicJwk: JsonWebKey; privateJwk: JsonWebKey }> {
+  const kp = (await webcrypto.subtle.generateKey(
+    {
+      name: 'RSASSA-PKCS1-v1_5',
+      modulusLength,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: 'SHA-256',
+    },
+    true,
+    ['sign', 'verify'],
+  )) as CryptoKeyPair
+  const { kty, n, e } = await webcrypto.subtle.exportKey('jwk', kp.publicKey)
+  const publicJwk: JsonWebKey = { kty, n, e, alg: 'RS256' }
+  const privateJwk = await webcrypto.subtle.exportKey('jwk', kp.privateKey)
+  return { publicJwk, privateJwk }
+}
+
+// An Ed25519 agent key, as browsers held before the move to RS256.
+async function makeEd25519KeyPair(): Promise<{ publicJwk: JsonWebKey; privateJwk: JsonWebKey }> {
   const kp = (await webcrypto.subtle.generateKey('Ed25519', true, ['sign', 'verify'])) as CryptoKeyPair
   const publicJwk = { ...(await webcrypto.subtle.exportKey('jwk', kp.publicKey)), alg: 'Ed25519' }
   const privateJwk = await webcrypto.subtle.exportKey('jwk', kp.privateKey)
@@ -76,7 +102,8 @@ async function signedHwkHeaders(
   const components = body
     ? ['@method', '@authority', '@path', 'content-type', 'signature-key']
     : ['@method', '@authority', '@path', 'signature-key']
-  const privKey = await webcrypto.subtle.importKey('jwk', privateJwk, { name: 'Ed25519' }, false, ['sign'])
+  const privKey = await webcrypto.subtle.importKey(
+    'jwk', privateJwk, AGENT_KEY_IMPORT[publicJwk.alg as string], false, ['sign'])
   const dry = (await sigFetch(url, {
     method: 'POST',
     headers: body ? { 'Content-Type': 'application/json' } : {},
@@ -120,11 +147,32 @@ describe('POST /bootstrap', () => {
     expect(payload.sub).toBe(out.agent_id)
     expect(payload.ps).toBe('https://ps.test')
     const cnf = payload.cnf as { jwk: JsonWebKey }
-    expect(cnf.jwk.kty).toBe(publicJwk.kty)
-    expect(cnf.jwk.crv).toBe(publicJwk.crv)
-    expect(cnf.jwk.x).toBe(publicJwk.x)
     // httpsig 2.0 verifiers require cnf.jwk to carry a fully-specified alg.
-    expect((cnf.jwk as { alg?: string }).alg).toBe('Ed25519')
+    expect(cnf.jwk).toEqual({ kty: 'RSA', n: publicJwk.n, e: publicJwk.e, alg: 'RS256' })
+  })
+
+  it('rejects an RSA key under 2048 bits (RFC 7518 §3.3)', async () => {
+    const app = await loadApp()
+    const { env } = await makeEnv()
+    const { publicJwk, privateJwk } = await makeEphemeralKeyPair(1024)
+    const body = JSON.stringify({})
+    const headers = await signedHwkHeaders(TEST_URL, body, publicJwk, privateJwk)
+    const res = await app.request('/bootstrap', { method: 'POST', headers, body }, env)
+    expect(res.status).toBe(401)
+    expect(((await res.json()) as any).error).toMatch(/1024 bits/)
+  })
+
+  it('still accepts an Ed25519 agent key', async () => {
+    const app = await loadApp()
+    const { env } = await makeEnv()
+    const { publicJwk, privateJwk } = await makeEd25519KeyPair()
+    const body = JSON.stringify({})
+    const headers = await signedHwkHeaders(TEST_URL, body, publicJwk, privateJwk)
+    const res = await app.request('/bootstrap', { method: 'POST', headers, body }, env)
+    expect(res.status).toBe(200)
+    const out = (await res.json()) as any
+    const cnf = decodeJWTPayload(out.agent_token).cnf as { jwk: JsonWebKey }
+    expect(cnf.jwk).toEqual({ kty: 'OKP', crv: 'Ed25519', x: publicJwk.x, alg: 'Ed25519' })
   })
 
   it('omits ps when none requested', async () => {
@@ -181,9 +229,13 @@ describe('POST /bootstrap', () => {
     const res = await app.request('/bootstrap', { method: 'POST', headers, body }, env)
     const out = (await res.json()) as any
 
-    const jkt = await computeJwkThumbprint({
-      kty: publicJwk.kty, crv: publicJwk.crv, x: publicJwk.x,
-    } as JsonWebKey)
+    // RFC 7638 §3.2: an RSA thumbprint covers e, kty, n, in that order.
+    const digest = await webcrypto.subtle.digest(
+      'SHA-256',
+      new TextEncoder().encode(JSON.stringify({ e: publicJwk.e, kty: 'RSA', n: publicJwk.n })),
+    )
+    const jkt = Buffer.from(digest).toString('base64url')
+    expect(await computeJwkThumbprint(publicJwk)).toBe(jkt)
     const local = out.agent_id.split(':')[1].split('@')[0]
     expect(await kv.get(`agent:name:${jkt}`)).toBe(local)
     expect(await kv.get(`agent:key:${local}`)).toBe(jkt)

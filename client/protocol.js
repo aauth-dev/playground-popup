@@ -57,14 +57,20 @@ function trace(label, extra) {
   try { console.log(`[aauth] ${label}`, extra ?? '') } catch {}
 }
 
-// httpsig 2.0 (signature-key -08 / RFC 9864) requires every signing JWK to
-// carry a fully-specified alg ('EdDSA' is rejected — 'Ed25519' is the
-// fully-specified name). WebCrypto's exportKey does not set alg, so every
-// JWK we hand to sigFetch as signingKey goes through this helper.
+// Export the agent's public JWK for use as a httpsig signing key: kty, n, e
+// and alg RS256. httpsig takes the signature algorithm from alg
+// (signature-key -08 / RFC 9864) and signs with RSASSA-PKCS1-v1_5 SHA-256.
+// app.js owns the key algorithm, so it does the export.
 async function exportSigningJwk(publicKey) {
-  const jwk = await crypto.subtle.exportKey('jwk', publicKey)
-  jwk.alg = 'Ed25519'
-  return jwk
+  return window.aauthEphemeral.exportPublicJwk(publicKey)
+}
+
+// The Signature-Key header shown in a request preview, before sigFetch
+// builds the real one: sig=hwk with alg, kty and the key's public members.
+const HWK_MEMBERS = { RSA: ['n', 'e'], OKP: ['crv', 'x'], EC: ['crv', 'x', 'y'], AKP: ['pub'] }
+function hwkPreview(jwk) {
+  return `sig=hwk;alg="${jwk.alg}";kty="${jwk.kty}"` +
+    (HWK_MEMBERS[jwk.kty] ?? []).map((m) => `;${m}="${jwk[m]}"`).join('')
 }
 
 // RFC 9421 covered components for every signed request we make.
@@ -780,7 +786,7 @@ async function runBootstrap(psUrl) {
   const { keyPair, publicJwk } = await window.aauthEphemeral.rotate()
   addLogStep(copy('bootstrap.generate_ephemeral.label'), 'success',
     desc('bootstrap.generate_ephemeral') +
-    tokenWrap(renderJSON({ kty: publicJwk.kty, crv: publicJwk.crv, x: publicJwk.x }))
+    tokenWrap(renderJSON(publicJwk))
   )
 
   // Step 1: POST /bootstrap to the Agent Provider. Signed sig=hwk so
@@ -797,7 +803,7 @@ async function runBootstrap(psUrl) {
       'Content-Digest': 'sha-256=:...:',
       'Signature-Input': 'sig=("@method" "@authority" "@path" "content-type" "content-digest" "signature-key");created=...',
       'Signature': 'sig=:...:',
-      'Signature-Key': `sig=hwk;alg="${publicJwk.alg}";kty="${publicJwk.kty}";crv="${publicJwk.crv}";x="${publicJwk.x}"`,
+      'Signature-Key': hwkPreview(publicJwk),
     }, body)
   )
 
@@ -867,7 +873,7 @@ async function runRefresh() {
       'Content-Digest': 'sha-256=:...:',
       'Signature-Input': 'sig=("@method" "@authority" "@path" "content-type" "content-digest" "signature-key");created=...',
       'Signature': 'sig=:...:',
-      'Signature-Key': `sig=hwk;alg="${publicJwk.alg}";kty="${publicJwk.kty}";crv="${publicJwk.crv}";x="${publicJwk.x}"`,
+      'Signature-Key': hwkPreview(publicJwk),
     }, body)
   )
 
