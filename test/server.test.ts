@@ -70,6 +70,7 @@ describe('GET /.well-known/aauth-agent.json', () => {
     expect(body.login_endpoint).toBe('https://playground.test/login')
     expect(body.client_name).toBe('test-agent')
     expect(body.localhost_callback_allowed).toBe(true)
+    expect(body.accept_signature_algs).toEqual(['ML-DSA-65', 'RS256', 'Ed25519', 'ES256'])
   })
 })
 
@@ -90,6 +91,16 @@ describe('GET /.well-known/aauth-resource.json', () => {
     })
     expect(body.scope_descriptions.openid).toBeUndefined()
     expect(body.scope_descriptions.profile).toBeUndefined()
+  })
+
+  it('lists ML-DSA-65 first in accept_signature_algs', async () => {
+    // A person server signs this resource's tokens with ML-DSA-65 only when
+    // the list names it.
+    const app = await loadApp()
+    const { env } = await makeEnv()
+    const res = await app.request('/.well-known/aauth-resource.json', {}, env)
+    const body = await res.json() as { accept_signature_algs?: string[] }
+    expect(body.accept_signature_algs).toEqual(['ML-DSA-65', 'RS256', 'Ed25519', 'ES256'])
   })
 })
 

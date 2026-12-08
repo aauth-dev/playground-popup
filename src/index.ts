@@ -81,6 +81,16 @@ const PS_IDENTITY_SCOPES: Set<string> = new Set([
 // freed for re-use on a future enrollment.
 const AGENT_NAME_TTL_SECONDS = 60 * 60 * 24 * 90
 
+// Signature algorithms this server verifies, in order of preference
+// (AAuth §Server Metadata, accept_signature_algs). Published under both
+// hats. verifyJWT verifies each of them on person and auth tokens, and
+// httpsig on request signatures (sig=jwt at /authorize and /api/demo, sig=hwk
+// at /bootstrap, /refresh and /agent/forget). A person server reads the list
+// to choose how it signs the tokens it issues for this resource: the Hellō
+// Wallet signs with ML-DSA-65 only for a recipient that lists it, and with
+// Ed25519 otherwise.
+const ACCEPT_SIGNATURE_ALGS = ['ML-DSA-65', 'RS256', 'Ed25519', 'ES256']
+
 // ── Well-known endpoints ──
 
 app.get('/.well-known/aauth-agent.json', (c) => {
@@ -96,6 +106,7 @@ app.get('/.well-known/aauth-agent.json', (c) => {
     callback_endpoint: `${origin}/callback`,
     login_endpoint: `${origin}/login`,
     localhost_callback_allowed: true,
+    accept_signature_algs: ACCEPT_SIGNATURE_ALGS,
   })
 })
 
@@ -112,6 +123,7 @@ app.get('/.well-known/aauth-resource.json', (c) => {
     access_mode: 'auth-token',
     authorization_endpoint: `${origin}/authorize`,
     scope_descriptions: SCOPE_DESCRIPTIONS,
+    accept_signature_algs: ACCEPT_SIGNATURE_ALGS,
   })
 })
 
